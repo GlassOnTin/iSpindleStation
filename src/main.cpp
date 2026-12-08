@@ -1,4 +1,4 @@
-// iSpindleStation v0.4.0 — Unified stock Nautilis iRelay + iSpindlePlotter firmware.
+// iSpindleStation v0.5.0 — Unified stock Nautilis iRelay + iSpindlePlotter firmware.
 //
 // Combines:
 // - GC9A01 240x240 round TFT display (HSPI SCK=14, MOSI=13, CS=0, DC=4, RST=5, BL=15)
@@ -106,6 +106,8 @@ static void loadHistoricalSlots()
         }
         if (excluded)
           continue;
+        if (cfg.fermentStartTs[s] > 0 && ts < cfg.fermentStartTs[s])
+          continue;
         JsonObject payload = doc["payload"];
         if (!payload.isNull())
         {
@@ -196,12 +198,17 @@ static void handleConfigSave()
 
   const char *intKeys[] = {
       "service", "custom_period", "ispindel_num", "i_broj", "unit_1", "unit_2",
-      "pressure_unit", "ledState", "tft_rotate", "buzz_yesno", "temp_yesno",
-      "temp_unit", "alarm_1", "alarm_2", "alarm_3", "alarm_4", "alarm_5",
-      "alarm_6", "minpressure", "maxpressure"};
+      "style_1", "style_2", "pressure_unit", "ledState", "tft_rotate", "buzz_yesno",
+      "temp_yesno", "temp_unit", "alarm_1", "alarm_2", "alarm_3", "alarm_4",
+      "alarm_5", "alarm_6", "minpressure", "maxpressure"};
   for (const char *k : intKeys)
     if (server.hasArg(k))
       doc[k] = server.arg(k).toInt();
+
+  const char *uintKeys[] = {"ferment_start_1", "ferment_start_2"};
+  for (const char *k : uintKeys)
+    if (server.hasArg(k))
+      doc[k] = (uint32_t)strtoul(server.arg(k).c_str(), nullptr, 10);
 
   if (server.hasArg("i_broj") && !server.hasArg("ispindel_num"))
     doc["ispindel_num"] = server.arg("i_broj").toInt();
@@ -275,10 +282,16 @@ static void handleConfigSave()
   if (cfg.tftRotate != prevRot)
     tft.setRotation(cfg.tftRotate % 4);
 
-  beepSettingsSaved();
+  if (!server.hasArg("silent"))
+    beepSettingsSaved();
   evaluateAlarms();
   drawDisplay(true);
 
+  if (server.hasArg("silent"))
+  {
+    server.send(200, "application/json", "{\"ok\":true}");
+    return;
+  }
   server.send(200, "text/html",
               "<!DOCTYPE html><html><head><meta charset='utf-8'><meta http-equiv='refresh' content='1;url=/'>"
               "<link rel='stylesheet' href='/style.css'></head><body style='text-align:center;padding:40px'>"
@@ -295,13 +308,24 @@ static void handleNewFermentation()
   if (sp < 1 || sp > 2)
     sp = 1;
 
+  uint32_t startTs = epochNow();
+  if (slots[sp].lastSeenEpoch >= startTs)
+    startTs = slots[sp].lastSeenEpoch + 1;
+  if (server.hasArg("ts"))
+    startTs = (uint32_t)strtoul(server.arg("ts").c_str(), nullptr, 10);
+
   cfg.og[sp] = 0.0f;
+  cfg.fermentStartTs[sp] = startTs;
   slots[sp].ogLocked = false;
   slots[sp].ogAutoDone = false;
   slots[sp].sampleCount = 0;
   slots[sp].abv = 0.0f;
   slots[sp].attenuation = 0.0f;
   slots[sp].stockFermState = 0;
+  slots[sp].phase = PHASE_INSUFFICIENT;
+  slots[sp].spundStage = SPUND_NONE;
+  slots[sp].robustOgVal = 0.0f;
+  slots[sp].peakActiveTempC = -100.0f;
   slots[sp].lastDropMillis = 0;
   graphCount[sp] = 0;
   graphNext[sp] = 0;
@@ -399,7 +423,7 @@ static void serveSlot(int s)
     return;
   }
   File f = SPIFFS.open(path, "r");
-  server.streamFile(f, "application/x-ndjson");
+  streamSpiffsReliable(f, "application/x-ndjson");
   f.close();
 }
 
@@ -688,7 +712,7 @@ void setup()
 {
   Serial.begin(115200);
   delay(100);
-  Serial.println("\niSpindleStation v0.4.0 boot");
+  Serial.printf("\niSpindleStation v%s boot\n", FIRMWARE_VERSION);
 
   fsMounted = SPIFFS.begin();
   if (!fsMounted)
@@ -755,7 +779,9 @@ void setup()
   server.on("/hidro", HTTP_GET, handleDashboard);
   server.on("/style.css", HTTP_GET, handleStyleCss);
   server.on("/app.js", HTTP_GET, handleAppJs);
+  server.on("/favicon.ico", HTTP_GET, []() { server.send(204, "image/x-icon", ""); });
   server.on("/api/status", HTTP_GET, handleApiStatus);
+  server.on("/api/chart", HTTP_GET, handleApiChart);
   server.on("/network", HTTP_GET, handleNetworkPage);
   server.on("/config", HTTP_GET, handleConfigPage);
   server.on("/managment", HTTP_GET, handleManagementPage);

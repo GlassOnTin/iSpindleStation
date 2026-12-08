@@ -34,6 +34,8 @@ nav .links a:hover{background:#323d49}
 .hero{font-size:1.9rem;font-weight:700;margin:4px 0 10px;color:#fff;display:flex;justify-content:space-between;align-items:baseline}
 label{display:block;font-size:.85rem;color:var(--mut);margin:10px 0 4px}
 input,select{width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--bdr);background:#12161a;color:var(--txt);font-size:.92rem}
+input[type=checkbox]{width:auto;padding:0;margin:0;accent-color:var(--acc);cursor:pointer}
+label.chk{display:inline-flex;align-items:center;gap:6px;margin:0;padding:7px 11px;border-radius:6px;background:#2c353f;color:var(--txt);font-size:.86rem;font-weight:600;cursor:pointer;user-select:none}
 button,.btn{display:inline-block;padding:8px 14px;border-radius:6px;border:none;background:var(--acc);color:#091318;font-weight:700;font-size:.9rem;cursor:pointer;text-decoration:none;margin-top:10px}
 button.sec,.btn.sec{background:#2c353f;color:var(--txt)}
 button.danger,.btn.danger{background:var(--err);color:#fff}
@@ -61,7 +63,17 @@ static const char NAV_BAR[] PROGMEM = R"rawliteral(
 // ---- Client-side iSpindlePlotter Analytics Engine (/app.js in PROGMEM) ----
 static const char APP_JS[] PROGMEM = R"rawliteral(
 (function(){
-  let state = { slot: 1, points: [], exclusions: [], segments: [], segIdx: -1, cursorH: null, chartMinH: 0, chartMaxH: 1, showPreStart: true, status: null, calPts: [] };
+  const STYLES = {
+    0: { id: 0, name: "Standard Ale", rem: 0.25, sigma: 0.08, rampAtten: 0.65, rampLo: 20.0, rampHi: 21.5 },
+    1: { id: 1, name: "Belgian / Trappist", rem: 0.18, sigma: 0.06, rampAtten: 0.62, rampLo: 23.0, rampHi: 25.0 },
+    2: { id: 2, name: "Lager", rem: 0.23, sigma: 0.07, rampAtten: 0.65, rampLo: 15.0, rampHi: 17.0 },
+    3: { id: 3, name: "Full-Bodied / Sweet", rem: 0.33, sigma: 0.07, rampAtten: 0.58, rampLo: 20.0, rampHi: 21.0 }
+  };
+  function getStyle(id) { return STYLES[id] || STYLES[0]; }
+
+  let savedExtrap = false;
+  try { savedExtrap = localStorage.getItem("isp_extrap") === "1"; } catch(e){}
+  let state = { slot: 1, style: 0, points: [], exclusions: [], segments: [], segIdx: -1, fermentStartTs: 0, cursorH: null, chartMinH: 0, chartMaxH: 1, showPreStart: true, extrapolate: savedExtrap, status: null, calPts: [] };
 
   function ensureSg(v) {
     if (!v || v <= 0.5) return 0;
@@ -92,7 +104,7 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
   }
 
   // FermentSegmenter (ported from FermentSegmenter.kt)
-  function detectSegments(pts) {
+  function detectSegmentsRaw(pts) {
     if (pts.length < 6) return [];
     const cuts = [0];
     for (let i=1; i<pts.length; i++) {
@@ -121,6 +133,41 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     return segs;
   }
 
+  function detectSegments(pts, fermentStartTs) {
+    if (!fermentStartTs || fermentStartTs <= 0) return detectSegmentsRaw(pts);
+    let split = pts.length;
+    for (let i=0; i<pts.length; i++) {
+      if (pts[i].ts >= fermentStartTs) { split = i; break; }
+    }
+    const segs = detectSegmentsRaw(pts.slice(0, split));
+    const curPts = pts.slice(split);
+    if (!curPts.length) {
+      segs.push({ startIdx: split, endIdx: split - 1, startTs: fermentStartTs, endTs: fermentStartTs, og: 0, fg: 0, current: true });
+      return segs;
+    }
+    const curSegs = detectSegmentsRaw(curPts);
+    for (const cs of curSegs) {
+      segs.push({
+        startIdx: cs.startIdx + split,
+        endIdx: cs.endIdx + split,
+        startTs: cs.startTs,
+        endTs: cs.endTs,
+        og: cs.og,
+        fg: cs.fg
+      });
+    }
+    const tailStart = curSegs.length ? (curSegs[curSegs.length - 1].endIdx + 1) : 0;
+    if (tailStart < curPts.length) {
+      const a = split + tailStart, b = pts.length - 1;
+      let lo = 99, hi = 0;
+      for (let k=a; k<=b; k++) { if (pts[k].sg < lo) lo = pts[k].sg; if (pts[k].sg > hi) hi = pts[k].sg; }
+      segs.push({ startIdx: a, endIdx: b, startTs: pts[a].ts, endTs: pts[b].ts, og: hi, fg: lo, current: true });
+    } else if (segs.length) {
+      segs[segs.length - 1].current = true;
+    }
+    return segs;
+  }
+
   // PlateauDetector (ported from PlateauDetector.kt: rolling slope <= 0.3 mSG/h for >= 2.5h)
   function detectPlateaus(hours, sgs) {
     const n = hours.length;
@@ -142,10 +189,14 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       while (j + 1 < n && flat[j+1]) j++;
       const dur = hours[j] - hours[i];
       if (dur >= 2.5 && (j - i + 1) >= 4) {
-        const sub = sgs.slice(i, j+1);
+        const subH = hours.slice(i, j+1), sub = sgs.slice(i, j+1);
         const med = median(sub);
-        const kind = (hours[i] - hours[0] < 3.0) ? "Lag" : ((hours[n-1] - hours[j] < 2.0) ? "Tail" : "Mid");
-        out.push({ startH: hours[i], endH: hours[j], durationH: dur, sg: med, kind });
+        const pf = fitLinear(subH, sub);
+        const pSlope = pf ? pf.slope : 0;
+        let kind = "Mid";
+        if (hours[i] - hours[0] < 3.0) kind = "Lag";
+        else if (hours[n-1] - hours[j] < 2.0 && dur >= 6.0 && pSlope >= -0.000045) kind = "Tail";
+        out.push({ startH: hours[i], endH: hours[j], durationH: dur, sg: med, slope: pSlope, kind });
       }
       i = j + 1;
     }
@@ -161,11 +212,37 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     return og - A * Math.exp(-Math.exp(u));
   }
 
-  // Levenberg-Marquardt MAP fitter with Gaussian attenuation prior N(0.75, 0.10^2).
+  // Inverse Modified-Gompertz: hours t at which SG(t) reaches targetSg in (fg, og)
+  function gompertzTimeForSg(og, fg, mu, lam, targetSg) {
+    const A = og - fg;
+    if (!(A > 1e-4) || !(mu > 1e-6) || targetSg <= fg || targetSg >= og) return null;
+    const remFrac = Math.max(1e-5, Math.min(0.999, (targetSg - fg) / A));
+    const u = Math.log(-Math.log(1.0 - remFrac));
+    const t = lam - (u - 1.0) * A / (mu * Math.E);
+    return isFinite(t) ? t : null;
+  }
+
+  function fmtShortTs(epochSec) {
+    if (!(epochSec > 1000000000)) return "";
+    const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    const d = new Date(epochSec * 1000);
+    const pad2 = n => (n < 10 ? "0" + n : "" + n);
+    return `${d.getDate()} ${months[d.getMonth()]} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function fmtEtaSpan(etaH, t0, absH) {
+    const dur = etaH >= 48 ? `~${(etaH / 24).toFixed(1)}d (${Math.round(etaH)}h)` : `~${etaH.toFixed(1)}h`;
+    const wall = (t0 > 1000000000 && isFinite(absH)) ? `, ${fmtShortTs(t0 + absH * 3600)}` : "";
+    return dur + wall;
+  }
+
+  // Levenberg-Marquardt MAP fitter with Gaussian attenuation prior N(0.75, 0.08^2).
   // When capture begins mid-fermentation (no lag plateau and observed attenuation < 45%
   // onto a settled terminal plateau), applies the Bayesian attenuation prior in reverse
   // from the observed terminal plateau FG to infer pre-capture OG and negative lag time (lam < 0).
-  function fitGompertz(hours, sgs, ogFixed, temps, hasLagPlateau, isTailSettled) {
+  function fitGompertz(hours, sgs, ogFixed, temps, lagP, isTailSettled, styleObj, thermalSlowdown) {
+    const st = styleObj || STYLES[0];
+    const hasLagPlateau = Boolean(lagP);
     const n = hours.length;
     if (n < 8) return null;
     const cur = sgs[n-1];
@@ -185,7 +262,7 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
         let best = null;
         for (let dfg = -12; dfg <= 12; dfg++) {
           const fgTry = fgBase + dfg * 0.00005;
-          const ogTry = 1.0 + (fgTry - 1.0) / 0.25;
+          const ogTry = 1.0 + (fgTry - 1.0) / Math.max(st.rem, 0.10);
           const ATry = Math.max(ogTry - fgTry, 0.005);
           const c0 = Math.max(y0 - fgTry, 0.0004);
           if (c0 >= ATry * 0.95) continue;
@@ -214,22 +291,33 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
             const u0i = Math.log(-Math.log(Math.max(1e-6, 1.0 - Math.min(0.95, c0i / Ai))));
             return { og: ogi, fg: fgi, mu: best.k * Ai / Math.E, lam: (u0i - 1.0) / best.k };
           };
-          const loCurve = mkBand(0.67, -1.96 * fgSigma);
-          const hiCurve = mkBand(0.80, 1.96 * fgSigma);
-          return { og: best.og, fg: best.fg, mu: best.mu, lam: best.lam, fgSigma, ogSigma, ogInferred: true, obsStartSg: ogFixed, loCurve, hiCurve, etaH: null };
+          const loAtt = Math.max(0.55, (1.0 - st.rem) - 0.08);
+          const hiAtt = Math.min(0.90, (1.0 - st.rem) + 0.06);
+          const loCurve = mkBand(loAtt, -1.96 * fgSigma);
+          const hiCurve = mkBand(hiAtt, 1.96 * fgSigma);
+          const endTol = Math.min(0.001, 0.05 * Math.max(best.og - best.fg, 0.002));
+          const tEndH = gompertzTimeForSg(best.og, best.fg, best.mu, best.lam, best.fg + endTol);
+          const etaH = (tEndH !== null && tEndH > hours[n-1]) ? (tEndH - hours[n-1]) : null;
+          return { og: best.og, fg: best.fg, mu: best.mu, lam: best.lam, fgSigma, ogSigma, progress: 1.0, ogInferred: true, obsStartSg: ogFixed, loCurve, hiCurve, tEndH, etaH };
         }
       }
     }
-    if (ogFixed - minObs < 0.003) return null;
-    const priorFg = Math.max(0.998, 1.0 + 0.25*(ogFixed - 1.0));
+    const priorFg = Math.max(0.998, 1.0 + st.rem * (ogFixed - 1.0));
     const tailMed = median(sgs.slice(-Math.min(12, n)));
-    let fg = Math.min(tailMed, ogFixed - 0.003);
-    let mu = 0.0012;
-    let lam = Math.max(0, hours[0] + 2.0);
+    const progress = Math.min(1.0, Math.max(0, (ogFixed - minObs) / Math.max(ogFixed - priorFg, 0.01)));
+    let fg = isTailSettled ? Math.min(tailMed, ogFixed - 0.002) : Math.min(priorFg, tailMed - 0.002);
+    const muPrior = Math.max(0.0004, (ogFixed - priorFg) / 96.0);
+    let mu = muPrior;
+    let lam = (lagP && lagP.endH > 0) ? lagP.endH : Math.min(hours[n-1] * 0.5, 12.0);
     let damp = 1e-2;
-    const priorWeight = 0.0005 / (0.10 * Math.max(ogFixed - 1.0, 0.01));
+    const sigmaObs = 0.0012;
+    const sigmaPrior = st.sigma * Math.max(ogFixed - 1.0, 0.02);
+    const priorScale = thermalSlowdown ? Math.max(1.35, 1.8 - 0.5 * progress) : Math.max(0.30, 1.0 - 0.75 * progress);
+    const priorWeight = isTailSettled
+      ? (0.0005 / sigmaPrior)
+      : (Math.sqrt(n) * sigmaObs * priorScale) / sigmaPrior;
 
-    for (let iter=0; iter<35; iter++) {
+    for (let iter=0; iter<45; iter++) {
       let JtJ = [[0,0,0],[0,0,0],[0,0,0]], Jtr = [0,0,0], rss = 0;
       const eps = 1e-5;
       for (let i=0; i<n; i++) {
@@ -252,6 +340,14 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       Jtr[0] += priorWeight * rPrior;
       JtJ[0][0] += priorWeight * priorWeight;
 
+      // Gentle rate prior during early onset (<25% expected drop) so 2-3 mSG noise cannot produce wild ETAs
+      if (!isTailSettled && progress < 0.25) {
+        const muWeight = Math.sqrt(n) * sigmaObs * (1.0 - progress * 4.0) / (muPrior * 1.2);
+        const rMu = (mu - muPrior) * muWeight;
+        Jtr[1] += muWeight * rMu;
+        JtJ[1][1] += muWeight * muWeight;
+      }
+
       for (let a=0;a<3;a++) JtJ[a][a] *= (1 + damp);
       // 3x3 solve
       const A = JtJ.map((row, idx) => row.concat([-Jtr[idx]]));
@@ -271,33 +367,53 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
         for (let c=k+1;c<3;c++) s -= A[k][c]*d[c];
         d[k] = Math.abs(A[k][k]) > 1e-12 ? s/A[k][k] : 0;
       }
-      const nFg = Math.max(0.990, Math.min(ogFixed - 0.004, fg + d[0]));
+      const nFg = Math.max(0.990, Math.min(ogFixed - 0.003, fg + d[0]));
       const nMu = Math.max(0.0001, Math.min(0.015, mu + d[1]));
-      const nLam = Math.max(0, Math.min(hours[n-1], lam + d[2]));
+      const nLam = Math.max(0, Math.min(hours[n-1] + 12.0, lam + d[2]));
       fg = nFg; mu = nMu; lam = nLam;
-      if (Math.abs(d[0]) < 1e-5 && Math.abs(d[1]) < 1e-6) break;
+      if (Math.abs(d[0]) < 1e-5 && Math.abs(d[1]) < 1e-6 && Math.abs(d[2]) < 1e-4) break;
     }
     const sigma = Math.max(0.0015, 0.06*(ogFixed - 1.0)*Math.max(0, 1 - (ogFixed - cur)/Math.max(ogFixed - fg, 1e-4)));
-    // ETA to fg + 0.001
+    // Estimated end time: SG within 0.001 (or 5% of total drop) of terminal FG
     const A = Math.max(ogFixed - fg, 1e-5);
-    let etaH = null;
+    let tEndH = null, etaH = null;
     if (A > 0.002) {
-      const targetRatio = 0.001 / A;
-      const uTarget = Math.log(-Math.log(targetRatio));
-      const tEnd = lam - (uTarget - 1.0) * A / (mu * Math.E);
-      if (isFinite(tEnd) && tEnd > hours[n-1]) etaH = tEnd - hours[n-1];
+      const endTol = Math.min(0.001, 0.05 * A);
+      const tEnd = gompertzTimeForSg(ogFixed, fg, mu, lam, fg + endTol);
+      if (tEnd !== null && tEnd > 0) {
+        tEndH = tEnd;
+        if (tEnd > hours[n-1]) etaH = tEnd - hours[n-1];
+      }
     }
-    return { og: ogFixed, fg, mu, lam, fgSigma: sigma, etaH };
+    return { og: ogFixed, fg, mu, lam, fgSigma: sigma, progress, tEndH, etaH };
+  }
+
+  function buildPriorGompertz(pts, styleObj) {
+    const st = styleObj || STYLES[0];
+    if (!pts || !pts.length) return null;
+    const og = Math.max(...pts.map(p => p.sg));
+    if (!(og > 1.005)) return null;
+    const lastH = (pts[pts.length - 1].ts - pts[0].ts) / 3600;
+    const fg = Math.max(0.998, 1.0 + st.rem * (og - 1.0));
+    const mu = Math.max(0.0004, (og - fg) / 96.0);
+    const lam = Math.max(12.0, lastH + 2.0);
+    const fgSigma = st.sigma * Math.max(og - 1.0, 0.02);
+    const tEndH = gompertzTimeForSg(og, fg, mu, lam, fg + Math.min(0.001, 0.05 * (og - fg)));
+    const etaH = (tEndH !== null && tEndH > lastH) ? (tEndH - lastH) : null;
+    return { og, fg, mu, lam, fgSigma, progress: 0, tEndH, etaH, priorOnly: true };
   }
 
   function analyseFerment(pts) {
-    if (pts.length < 6) return { phase: "Waiting", desc: "Need at least 6 readings (>= 1 hour) to classify.", spund: null, gompertz: null, plateaus: [] };
+    const st = getStyle(state.style);
+    const priorGomp = buildPriorGompertz(pts, st);
+    if (pts.length < 6) return { phase: "Waiting", desc: "Need at least 6 readings (>= 1 hour) to classify.", spund: null, gompertz: null, priorGompertz: priorGomp, plateaus: [] };
     const t0 = pts[0].ts;
     const hours = pts.map(p => (p.ts - t0)/3600);
     const sgs = pts.map(p => p.sg);
     const temps = pts.map(p => p.temp);
-    const spanH = hours[hours.length-1] - hours[0];
-    if (spanH < 1.0) return { phase: "Waiting", desc: "Collecting initial baseline readings.", spund: null, gompertz: null, plateaus: [] };
+    const lastH = hours[hours.length-1];
+    const spanH = lastH - hours[0];
+    if (spanH < 1.0) return { phase: "Waiting", desc: "Collecting initial baseline readings.", spund: null, gompertz: null, priorGompertz: priorGomp, plateaus: [] };
 
     const plateaus = detectPlateaus(hours, sgs);
     let ogRaw = Math.max(...sgs);
@@ -307,63 +423,95 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     const fitSgs = krausen ? sgs.map(v => Math.min(v, ogObs)) : sgs;
     const cur = sgs[sgs.length-1];
 
-    // Tail 6h slope
-    const tailCut = hours[hours.length-1] - 6.0;
-    const tH=[], tS=[];
-    for (let i=0;i<hours.length;i++) if (hours[i]>=tailCut){ tH.push(hours[i]); tS.push(sgs[i]); }
-    const tf = fitLinear(tH, tS);
-    const rate = tf ? tf.slope : 0;
+    // Tail 6h and 12h slopes
+    const slopeOver = winH => {
+      const cut = lastH - winH;
+      const x=[], y=[];
+      for (let i=0;i<hours.length;i++) if (hours[i]>=cut){ x.push(hours[i]); y.push(sgs[i]); }
+      const f = fitLinear(x, y);
+      return f ? f.slope : 0;
+    };
+    const rate = slopeOver(6.0);
+    const rate12 = spanH >= 10.0 ? slopeOver(12.0) : rate;
 
-    // Cold crash & plateau settlement checks
+    // Exothermic peak, thermal brake, cold crash & genuine terminal plateau checks
     const maxT = Math.max(...temps), curT = temps[temps.length-1];
+    let peakActiveT = -99;
+    for (let i=0;i<pts.length;i++) if (ogObs - fitSgs[i] >= 0.002 && temps[i] > peakActiveT) peakActiveT = temps[i];
+    if (peakActiveT < -50) peakActiveT = maxT;
+    const tail12T = temps.filter((_, i) => hours[i] >= lastH - 12.0);
+    const tail24T = temps.filter((_, i) => hours[i] >= lastH - 24.0);
+    const mean12T = tail12T.length ? (tail12T.reduce((a,b)=>a+b,0)/tail12T.length) : curT;
+    const min24T = tail24T.length ? Math.min(...tail24T) : curT;
     const warmMedT = median(temps.slice(0, Math.max(6, Math.floor(temps.length * 0.7))));
+
     const smoothSgs = fitSgs.map((v, i) => {
       const a = fitSgs[Math.max(0, i-1)], c = fitSgs[Math.min(fitSgs.length-1, i+1)];
       return a + v + c - Math.min(a, v, c) - Math.max(a, v, c);
     });
     const minSg = Math.min(...smoothSgs);
     const obsDrop = ogObs - minSg;
-    const rateNearZero = (rate >= -0.00012 && rate <= 0.00040);
-    const hasTailPlateau = plateaus.some(p => p.kind === "Tail" || (p.kind === "Mid" && (hours[hours.length-1] - p.endH) <= 6.0 && p.durationH >= 8.0));
-    const isTailSettled = (rateNearZero && obsDrop >= 0.002) || hasTailPlateau;
+    const priorFgObs = Math.max(0.998, 1.0 + st.rem * (ogObs - 1.0));
+    const obsAtten = (ogObs - cur) / Math.max(ogObs - 1.0, 1e-4);
 
-    const gomp = fitGompertz(hours, fitSgs, ogObs, temps, Boolean(lagP), isTailSettled);
+    // Truly flat terminal tail requires < ~0.85 SG pts/day (-0.035 mSG/h) over 12h (or >=10h for short late-entry captures)
+    const isTrulyFlat = (spanH >= 10.0 && rate12 >= -0.000035 && rate12 <= 0.00025 && rate >= -0.000045);
+    const hasTailPlateau = plateaus.some(p => p.kind === "Tail");
+    const exothermicDropC = Math.max(peakActiveT - mean12T, peakActiveT - min24T);
+    const exothermicBrake = (peakActiveT - mean12T >= 1.0 || peakActiveT - min24T >= 1.4) && (curT < st.rampLo);
+    const needsProfileRamp = (obsAtten >= st.rampAtten) && (curT < st.rampLo - 0.8);
+    const thermalSlowdown = !isTrulyFlat && (obsAtten >= 0.45 * (1.0 - st.rem)) && (cur > priorFgObs + 0.002) &&
+                            (rate12 > -0.00045) && (exothermicBrake || needsProfileRamp);
+    const isTailSettled = (isTrulyFlat && obsDrop >= 0.002 && !thermalSlowdown) || (hasTailPlateau && isTrulyFlat);
+
+    const gomp = fitGompertz(hours, fitSgs, ogObs, temps, lagP, isTailSettled, st, thermalSlowdown);
     const og = (gomp && gomp.ogInferred) ? gomp.og : ogObs;
-    const priorFg = Math.max(0.998, 1.0 + 0.25*(og - 1.0));
+    const priorFg = Math.max(0.998, 1.0 + st.rem * (og - 1.0));
     const predFg = gomp ? gomp.fg : priorFg;
     const drop = og - cur;
     const maxDrop = og - minSg;
-    const isSettled = (rateNearZero && maxDrop >= 0.003 && (cur <= predFg + 0.002 || minSg <= predFg + 0.001)) || hasTailPlateau;
-    const isColdCrash = maxDrop >= 0.003 && ((maxT - curT >= 3.5) || (isSettled && (warmMedT - curT >= 1.5) && curT < 16.5));
+    const stuckMargin = Math.max(0.006, 1.4 * st.sigma * (og - 1.0));
+    const isSettled = isTailSettled && maxDrop >= 0.003 && (cur <= priorFg + stuckMargin);
+    const isColdCrash = maxDrop >= 0.003 && (((peakActiveT - curT) >= 3.5) || (isSettled && (warmMedT - curT >= 1.5) && curT < 16.5));
     const ogNote = (gomp && gomp.ogInferred)
       ? ` Bayesian inferred OG: ${gomp.og.toFixed(4)} (±${gomp.ogSigma.toFixed(3)}, started ~${Math.abs(gomp.lam).toFixed(0)}h before capture at ${gomp.obsStartSg.toFixed(4)}).`
       : "";
 
+    const etaTxt = (gomp && gomp.etaH) ? ` (ETA ${fmtEtaSpan(gomp.etaH, t0, gomp.tEndH)})` : "";
     let phase = "Active", desc = "";
     if (isColdCrash) {
       phase = "Cold Crash";
-      desc = `Temperature dropped from ${maxT.toFixed(1)}° to ${curT.toFixed(1)}°. Apparent SG (${cur.toFixed(4)} vs plateau ${predFg.toFixed(4)}) includes thermal density shift.${ogNote}`;
+      desc = `Temperature dropped from ${peakActiveT.toFixed(1)}° to ${curT.toFixed(1)}°. Apparent SG (${cur.toFixed(4)} vs plateau ${predFg.toFixed(4)}) includes thermal density shift.${ogNote}`;
     } else if (maxDrop < 0.003 && rate > -0.00008) {
       phase = "Lag";
-      desc = `Yeast adapting in wort (${spanH.toFixed(1)} h). Hold fermentation temperature steady.`;
-    } else if (isSettled || (rateNearZero && drop > 0.005 && cur <= priorFg + 0.003)) {
+      const pEta = (!gomp && priorGomp && priorGomp.etaH) ? ` Prior est. end: ${fmtEtaSpan(priorGomp.etaH, t0, priorGomp.tEndH)}.` : "";
+      desc = `Yeast adapting in wort (${spanH.toFixed(1)} h). Hold fermentation temperature steady.${pEta}`;
+    } else if (thermalSlowdown) {
+      phase = "Warm / Ramp";
+      const rampRange = `${st.rampLo.toFixed(0)}–${st.rampHi.toFixed(0)}°`;
+      if (exothermicBrake) {
+        desc = `Thermal brake: cooled ${exothermicDropC.toFixed(1)}° off active peak (${peakActiveT.toFixed(1)}° → ${min24T.toFixed(1)}°, now ${curT.toFixed(1)}°), slowing to ${(rate12*1000).toFixed(2)} mSG/h at ${(obsAtten*100).toFixed(1)}% atten. Ramp gradually to ${rampRange} to finish toward FG ~${predFg.toFixed(4)}${etaTxt}.`;
+      } else {
+        desc = `At ${(obsAtten*100).toFixed(1)}% attenuation (${(rate12*1000).toFixed(2)} mSG/h) at ${curT.toFixed(1)}°. Ramp gradually to ${rampRange} (${st.name} finish) to reach predicted FG ~${predFg.toFixed(4)}${etaTxt}.`;
+      }
+    } else if (isSettled) {
       // SettlingDetector / Gompertz tail plateau reached
       phase = "Conditioning";
-      desc = `Gravity settled near FG (${predFg.toFixed(4)}).${ogNote} Allow diacetyl rest and yeast cleanup before cold crashing.`;
-    } else if (rateNearZero && drop > 0.005 && cur > priorFg + 0.005) {
+      desc = `Gravity settled near FG (${predFg.toFixed(4)}, 12h rate ${(rate12*1000).toFixed(2)} mSG/h).${ogNote} Allow diacetyl rest and yeast cleanup before cold crashing.`;
+    } else if (isTrulyFlat && drop > 0.005 && cur > priorFg + stuckMargin) {
       phase = "Stuck";
-      desc = `Stalled at ${cur.toFixed(4)} above expected FG (${priorFg.toFixed(4)}). Consider warming or gently rousing yeast.`;
-    } else if (rate < -0.0005 || (maxDrop / Math.max(og - predFg, 0.001)) < 0.5 || (cur - predFg) > 0.012) {
+      desc = `Stalled at ${cur.toFixed(4)} above expected ${st.name} FG (${priorFg.toFixed(4)}). Warm toward ${st.rampLo.toFixed(0)}–${st.rampHi.toFixed(0)}° or gently rouse yeast.`;
+    } else if (rate < -0.0005 || (maxDrop / Math.max(og - predFg, 0.001)) < 0.5 || (rate12 < -0.00015 && (cur - predFg) > 0.012)) {
       phase = "Active";
       const midPause = plateaus.find(p => p.kind === "Mid" && Math.abs(cur - p.sg) <= 0.002);
       if (midPause) {
         desc = `Paused at ${midPause.sg.toFixed(4)} for ${midPause.durationH.toFixed(1)} h (possible diauxic shift as yeast switches sugars).`;
       } else {
-        desc = `Dropping at ${(rate*1000).toFixed(2)} mSG/h. Predicted FG: ${predFg.toFixed(4)}` + (gomp && gomp.etaH ? ` (ETA ~${gomp.etaH.toFixed(0)} h).` : ".");
+        desc = `Dropping at ${(rate*1000).toFixed(2)} mSG/h. Predicted FG: ${predFg.toFixed(4)}${etaTxt}.`;
       }
     } else {
       phase = "Slowing";
-      desc = `Decelerating (${(rate*1000).toFixed(2)} mSG/h) approaching predicted FG ${predFg.toFixed(4)}.`;
+      desc = `Decelerating (${(rate12*1000).toFixed(2)} mSG/h) approaching predicted FG ${predFg.toFixed(4)}${etaTxt}.`;
     }
 
     // Spunding readiness (Spunding.kt)
@@ -373,15 +521,22 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       const minDrop10 = Math.min(0.005, 0.50*(og - predFg));
       const t10 = Math.max(og - Math.max(0.15*(og - predFg), minDrop10), t15);
       const refSg = Math.min(cur, minSg);
+      const lastH = hours[hours.length-1];
+      const gForSpund = gomp || priorGomp;
+      const etaToSg = targetSg => {
+        if (!gForSpund) return "";
+        const th = gompertzTimeForSg(gForSpund.og, gForSpund.fg, gForSpund.mu, gForSpund.lam, targetSg);
+        return (th !== null && th > lastH) ? ` (${fmtEtaSpan(th - lastH, t0, th)})` : "";
+      };
       if (phase === "Conditioning" || phase === "Clarifying" || phase === "Cold Crash" || refSg <= t15) {
         spund = { stage: "~15 psi (1.03 bar)", note: `At/near terminal gravity (<= ${t15.toFixed(3)}). Bung up to ~15 psi for natural carbonation.` };
       } else if (refSg <= t10) {
-        spund = { stage: "~10 psi (0.69 bar)", note: `Active descent underway. Safe for ~10 psi; raise to ~15 psi at SG ${t15.toFixed(3)}.` };
+        spund = { stage: "~10 psi (0.69 bar)", note: `Active descent underway. Safe for ~10 psi; raise to ~15 psi at SG ${t15.toFixed(3)}${etaToSg(t15)}.` };
       } else {
-        spund = { stage: "Hold (0 psi)", note: `Leave blow-off open until SG reaches ${t10.toFixed(3)} so pressure does not suppress yeast growth.` };
+        spund = { stage: "Hold (0 psi)", note: `Leave blow-off open until SG reaches ${t10.toFixed(3)}${etaToSg(t10)} so pressure does not suppress yeast growth.` };
       }
     }
-    return { phase, desc, spund, gompertz: gomp, plateaus, og, predFg, rate, hours, sgs, temps };
+    return { phase, desc, spund, gompertz: gomp, priorGompertz: priorGomp, plateaus, og, predFg, rate, hours, sgs, temps };
   }
 
   function drawChart(canvasId, analysis, pts) {
@@ -403,17 +558,36 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     const t0 = pts[0].ts;
     const hours = pts.map(p => (p.ts - t0)/3600);
     const lastObsH = hours[hours.length-1];
-    const gomp = analysis.gompertz;
+    const gomp = analysis.gompertz || (state.extrapolate ? analysis.priorGompertz : null);
     const extendPre = Boolean(gomp && gomp.ogInferred && gomp.lam < 0 && state.showPreStart);
+    const extendPost = Boolean(state.extrapolate && gomp);
     const minH = extendPre ? Math.max(gomp.lam - 10.0, -96.0) : 0;
-    const maxH = Math.max(lastObsH, gomp && gomp.etaH ? lastObsH + Math.min(gomp.etaH, 72) : lastObsH, 1);
+    let maxH = Math.max(lastObsH, 1);
+    if (extendPost) {
+      const targetEndH = (gomp.tEndH && gomp.tEndH > 0) ? gomp.tEndH * 1.08 : (lastObsH + 24);
+      maxH = Math.min(lastObsH + 720, Math.max(lastObsH * 1.12, lastObsH + 6, targetEndH, 1));
+    }
     const spanX = Math.max(maxH - minH, 1);
     state.chartMinH = minH;
     state.chartMaxH = maxH;
 
+    const bandBounds = h => {
+      if (!gomp) return null;
+      if (gomp.ogInferred && gomp.loCurve && gomp.hiCurve) {
+        const a = gompertzEval(gomp.loCurve.og, gomp.loCurve.fg, gomp.loCurve.mu, gomp.loCurve.lam, h);
+        const b = gompertzEval(gomp.hiCurve.og, gomp.hiCurve.fg, gomp.hiCurve.mu, gomp.hiCurve.lam, h);
+        return [Math.min(a, b), Math.max(a, b)];
+      }
+      const rateSpread = 0.22 * Math.max(0, 1.0 - (gomp.progress || 0));
+      const a = gompertzEval(gomp.og, gomp.fg - 1.96*gomp.fgSigma, gomp.mu * (1.0 + rateSpread), gomp.lam, h);
+      const b = gompertzEval(gomp.og, gomp.fg + 1.96*gomp.fgSigma, gomp.mu * Math.max(0.4, 1.0 - rateSpread), gomp.lam, h);
+      return [Math.min(a, b), Math.max(a, b)];
+    };
+
     let minSg = Math.min(...pts.map(p=>p.sg)), maxSg = Math.max(...pts.map(p=>p.sg));
     if (gomp) {
-      minSg = Math.min(minSg, gomp.fg - 1.96 * gomp.fgSigma);
+      const endBand = bandBounds(maxH);
+      minSg = Math.min(minSg, extendPost ? (gomp.fg - 1.96 * gomp.fgSigma) : endBand[0]);
       if (extendPre) {
         maxSg = Math.max(maxSg, gomp.hiCurve ? gomp.hiCurve.og : gomp.og);
       } else {
@@ -491,14 +665,31 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       ctx.fillText("Capture Start", cx0 + 4, padT + ch - 6);
     }
 
-    // Mark "Now" divider when forward Gompertz projection extends beyond observations
+    // Mark "Now" divider & Estimated End marker when forward Gompertz projection extends beyond observations
     if (maxH > lastObsH + 0.5 && lastObsH > 0) {
       const nx = xOf(lastObsH);
       ctx.strokeStyle = "rgba(230,237,243,0.35)"; ctx.lineWidth = 1; ctx.setLineDash([3,3]);
       ctx.beginPath(); ctx.moveTo(nx, padT); ctx.lineTo(nx, padT + ch); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
-      ctx.fillText("Now", Math.min(nx + 4, W - padR - 26), padT + ch - 5);
+      ctx.fillText("Now", Math.min(nx + 4, W - padR - 28), padT + ch - 5);
+    }
+    if (extendPost && gomp && gomp.tEndH && gomp.tEndH <= maxH) {
+      const ex = xOf(gomp.tEndH);
+      const endSg = gompertzEval(gomp.og, gomp.fg, gomp.mu, gomp.lam, gomp.tEndH);
+      const ey = yOf(endSg);
+      ctx.strokeStyle = "rgba(32,224,96,0.55)"; ctx.lineWidth = 1; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(ex, padT); ctx.lineTo(ex, padT + ch); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#20e060";
+      ctx.beginPath(); ctx.arc(ex, ey, 3.5, 0, Math.PI*2); ctx.fill();
+      ctx.font = "10.5px sans-serif";
+      const endTag = (gomp.priorOnly ? "Prior End " : "Est. End ") + `~${gomp.fg.toFixed(3)} (` +
+        (t0 > 1000000000 ? fmtShortTs(t0 + gomp.tEndH * 3600) : `+${Math.round(gomp.tEndH)}h`) + ")";
+      ctx.textAlign = (ex > padL + cw * 0.62) ? "right" : "left";
+      const tx = (ex > padL + cw * 0.62) ? (ex - 6) : (ex + 6);
+      ctx.fillText(endTag, tx, Math.min(padT + ch - 18, Math.max(padT + 14, ey - 8)));
+      ctx.textAlign = "left";
     }
 
     // Shade detected plateaus (Lag / Mid diauxic / Tail)
@@ -513,24 +704,17 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
 
     // Gompertz curve & Bayesian credible band across [minH, maxH]
     if (gomp) {
-      const steps = 90;
-      const evalLo = h => (gomp.ogInferred && gomp.loCurve)
-        ? gompertzEval(gomp.loCurve.og, gomp.loCurve.fg, gomp.loCurve.mu, gomp.loCurve.lam, h)
-        : gompertzEval(gomp.og, gomp.fg - 1.96*gomp.fgSigma, gomp.mu, gomp.lam, h);
-      const evalHi = h => (gomp.ogInferred && gomp.hiCurve)
-        ? gompertzEval(gomp.hiCurve.og, gomp.hiCurve.fg, gomp.hiCurve.mu, gomp.hiCurve.lam, h)
-        : gompertzEval(gomp.og, gomp.fg + 1.96*gomp.fgSigma, gomp.mu, gomp.lam, h);
-
+      const steps = 96;
       ctx.fillStyle = "rgba(32,224,96,0.13)";
       ctx.beginPath();
       for (let s=0; s<=steps; s++) {
         const h = minH + (s/steps)*spanX;
-        const y = evalLo(h);
+        const y = bandBounds(h)[0];
         s===0 ? ctx.moveTo(xOf(h), yOf(y)) : ctx.lineTo(xOf(h), yOf(y));
       }
       for (let s=steps; s>=0; s--) {
         const h = minH + (s/steps)*spanX;
-        const y = evalHi(h);
+        const y = bandBounds(h)[1];
         ctx.lineTo(xOf(h), yOf(y));
       }
       ctx.closePath(); ctx.fill();
@@ -564,19 +748,22 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       idx===0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
     });
     ctx.stroke();
+    if (pts.length === 1) {
+      ctx.fillStyle = "#38dbff";
+      ctx.beginPath(); ctx.arc(xOf(hours[0]), yOf(pts[0].sg), 3.5, 0, Math.PI*2); ctx.fill();
+    }
     ctx.restore();
 
     ctx.fillStyle = "#ff8c42"; ctx.font = "11px sans-serif";
     ctx.fillText(maxT.toFixed(1)+"°", W-padR+4, padT+10);
     ctx.fillText(minT.toFixed(1)+"°", W-padR+4, padT+ch);
 
-    // Cursor overlay (supports both pre-capture predicted region and captured telemetry)
+    // Cursor overlay (supports pre-capture predicted region, captured telemetry, and forward forecast)
     if (state.cursorH !== null) {
       if (extendPre && state.cursorH < -0.1) {
         const chH = Math.max(minH, state.cursorH);
         const predSg = gompertzEval(gomp.og, gomp.fg, gomp.mu, gomp.lam, chH);
-        const loSg = gomp.loCurve ? gompertzEval(gomp.loCurve.og, gomp.loCurve.fg, gomp.loCurve.mu, gomp.loCurve.lam, chH) : predSg - 1.96*gomp.fgSigma;
-        const hiSg = gomp.hiCurve ? gompertzEval(gomp.hiCurve.og, gomp.hiCurve.fg, gomp.hiCurve.mu, gomp.hiCurve.lam, chH) : predSg + 1.96*gomp.fgSigma;
+        const [loSg, hiSg] = bandBounds(chH);
         const cx = xOf(chH), cy = yOf(predSg);
         ctx.strokeStyle = "rgba(32,224,96,0.8)"; ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT+ch); ctx.stroke();
@@ -584,6 +771,19 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
         const dt = t0 > 1000000000 ? new Date((t0 + chH * 3600) * 1000).toLocaleString() : "";
         document.getElementById("cursorReadout").textContent =
           `Predicted Pre-Capture ${dt} (${chH.toFixed(1)}h): Model SG ${predSg.toFixed(4)} (67–80% atten band ${loSg.toFixed(3)}..${hiSg.toFixed(3)})`;
+      } else if (extendPost && gomp && state.cursorH > lastObsH + 0.1) {
+        const chH = Math.min(maxH, state.cursorH);
+        const predSg = gompertzEval(gomp.og, gomp.fg, gomp.mu, gomp.lam, chH);
+        const [loSg, hiSg] = bandBounds(chH);
+        const cx = xOf(chH), cy = yOf(predSg);
+        ctx.strokeStyle = "rgba(32,224,96,0.8)"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT+ch); ctx.stroke();
+        ctx.fillStyle = "#20e060"; ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI*2); ctx.fill();
+        const dt = t0 > 1000000000 ? new Date((t0 + chH * 3600) * 1000).toLocaleString() : "";
+        const remH = chH - lastObsH;
+        const remLbl = remH >= 48 ? `+${(remH/24).toFixed(1)}d` : `+${remH.toFixed(1)}h`;
+        document.getElementById("cursorReadout").textContent =
+          `Forecast ${dt} (+${chH.toFixed(1)}h, in ${remLbl}): Pred SG ${predSg.toFixed(4)} (95% CI ${loSg.toFixed(3)}..${hiSg.toFixed(3)})`;
       } else {
         let ci = 0, bestD = 1e9;
         for (let i=0; i<hours.length; i++) {
@@ -602,29 +802,56 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     }
   }
 
+  function slotFermentStart(slot) {
+    if (!state.status || !state.status.slots) return 0;
+    const sl = state.status.slots.find(x => x.slot === slot);
+    return sl ? (sl.fermentStartTs || 0) : 0;
+  }
+
+  function slotStyle(slot) {
+    if (state.status && state.status.slots) {
+      const sl = state.status.slots.find(x => x.slot === slot);
+      if (sl && typeof sl.style === "number") return sl.style;
+    }
+    try {
+      const v = localStorage.getItem("isp_style_" + slot);
+      if (v !== null) return parseInt(v, 10) || 0;
+    } catch(e){}
+    return 0;
+  }
+
+  function badgeClassForPhase(ph) {
+    if (ph === "Stuck") return "b-err";
+    if (ph === "Warm / Ramp") return "b-warn";
+    if (ph === "Active") return "b-ok";
+    return "b-info";
+  }
+
   function renderActiveView() {
     const raw = state.points;
     const excl = state.exclusions.filter(e => e.slot === state.slot);
     const filtered = raw.filter(p => !excl.some(e => p.ts >= e.startTs && p.ts <= e.endTs));
-    state.segments = detectSegments(filtered);
+    const fStart = slotFermentStart(state.slot) || state.fermentStartTs || 0;
+    state.segments = detectSegments(filtered, fStart);
     let viewPts = filtered;
     if (state.segments.length > 0) {
       if (state.segIdx < 0) state.segIdx = state.segments.length - 1;
       if (state.segIdx < state.segments.length) {
         const seg = state.segments[state.segIdx];
-        viewPts = filtered.slice(seg.startIdx, seg.endIdx + 1);
+        viewPts = (seg.endIdx >= seg.startIdx) ? filtered.slice(seg.startIdx, seg.endIdx + 1) : [];
       }
     }
     const segLabel = document.getElementById("segLabel");
     if (segLabel) {
       if (!state.segments.length) segLabel.textContent = `All readings (${viewPts.length})`;
       else if (state.segIdx >= state.segments.length) segLabel.textContent = `All (${viewPts.length} pts)`;
+      else if (state.segments[state.segIdx].current) segLabel.textContent = `Current (${viewPts.length} pts)`;
       else segLabel.textContent = `Ferment ${state.segIdx+1}/${state.segments.length} (${viewPts.length} pts)`;
     }
 
     const an = analyseFerment(viewPts);
     const pBadge = document.getElementById("phaseBadge");
-    if (pBadge) { pBadge.textContent = an.phase; pBadge.className = "badge " + (an.phase==="Stuck"?"b-err":(an.phase==="Active"?"b-ok":"b-info")); }
+    if (pBadge) { pBadge.textContent = an.phase; pBadge.className = "badge " + badgeClassForPhase(an.phase); }
     const pDesc = document.getElementById("phaseDesc");
     if (pDesc) pDesc.textContent = an.desc;
     const spBox = document.getElementById("spundBox");
@@ -652,47 +879,113 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     state.viewPts = viewPts;
   }
 
-  async function loadSlot(s) {
-    state.slot = s; state.cursorH = null;
-    const [ndjson, exclRes] = await Promise.all([
-      fetch(`/data/${s}.jsonl`).then(r => r.text()),
-      fetch(`/exclusions`).then(r => r.json()).catch(()=>[])
-    ]);
-    state.exclusions = Array.isArray(exclRes) ? exclRes : [];
-    const pts = [];
-    for (const line of ndjson.split("\n")) {
-      if (!line.trim()) continue;
+  async function fetchWithRetry(url, asJson, tries = 3) {
+    let lastErr = null;
+    for (let a = 0; a < tries; a++) {
       try {
-        const obj = JSON.parse(line);
-        const pl = obj.payload || {};
-        const sg = ensureSg(parseFloat(pl.gravity || 0));
-        if (sg > 0.5) {
-          pts.push({
-            id: obj.id || 0,
-            ts: obj.ts || 0,
-            sg,
-            temp: parseFloat(pl.temperature || 0),
-            batt: parseFloat(pl.battery || 0),
-            angle: parseFloat(pl.angle || 0)
-          });
-        }
-      } catch(e){}
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return asJson ? await res.json() : await res.text();
+      } catch (e) {
+        lastErr = e;
+        if (a + 1 < tries) await new Promise(r => setTimeout(r, 350 * (a + 1)));
+      }
     }
-    state.points = pts;
-    state.segIdx = -1;
-    renderActiveView();
+    throw lastErr;
+  }
+
+  let slotRetryTimer = null;
+  async function loadSlot(s) {
+    if (slotRetryTimer) { clearTimeout(slotRetryTimer); slotRetryTimer = null; }
+    state.slot = s; state.cursorH = null;
+    if (!state.points.length) {
+      const pb = document.getElementById("phaseBadge");
+      if (pb) { pb.textContent = "Loading"; pb.className = "badge b-info"; }
+    }
+    try {
+      const exclRes = await fetchWithRetry(`/exclusions`, true, 2).catch(() => []);
+      let rawTxt = "";
+      try {
+        rawTxt = await fetchWithRetry(`/api/chart?slot=${s}`, false, 3);
+      } catch (_) {
+        rawTxt = await fetchWithRetry(`/data/${s}.jsonl`, false, 2);
+      }
+      if (state.slot !== s) return;
+      state.exclusions = Array.isArray(exclRes) ? exclRes : [];
+      const pts = [];
+      for (const line of rawTxt.split("\n")) {
+        const tr = line.trim();
+        if (!tr) continue;
+        try {
+          if (tr[0] === "{") {
+            const obj = JSON.parse(tr);
+            const pl = obj.payload || {};
+            const sg = ensureSg(parseFloat(pl.gravity || 0));
+            if (sg > 0.5) {
+              pts.push({
+                id: obj.id || 0,
+                ts: obj.ts || 0,
+                sg,
+                temp: parseFloat(pl.temperature || 0),
+                batt: parseFloat(pl.battery || 0),
+                angle: parseFloat(pl.angle || 0)
+              });
+            }
+          } else {
+            const parts = tr.split(",");
+            if (parts.length >= 6) {
+              const sg = ensureSg(parseFloat(parts[2]));
+              if (sg > 0.5) {
+                pts.push({
+                  id: parseInt(parts[0], 10) || 0,
+                  ts: parseInt(parts[1], 10) || 0,
+                  sg,
+                  temp: parseFloat(parts[3]) || 0,
+                  batt: parseFloat(parts[4]) || 0,
+                  angle: parseFloat(parts[5]) || 0
+                });
+              }
+            }
+          }
+        } catch(e){}
+      }
+      state.points = pts;
+      state.fermentStartTs = slotFermentStart(s);
+      state.style = slotStyle(s);
+      const sel = document.getElementById("styleSel");
+      if (sel) sel.value = String(state.style);
+      state.segIdx = -1;
+      renderActiveView();
+    } catch (err) {
+      const pb = document.getElementById("phaseBadge");
+      if (pb) { pb.textContent = "Retrying"; pb.className = "badge b-warn"; }
+      const pd = document.getElementById("phaseDesc");
+      if (pd) pd.textContent = "Weak Wi-Fi transfer interrupted — retrying chart load...";
+      slotRetryTimer = setTimeout(() => loadSlot(state.slot), 2500);
+    }
   }
 
   async function loadStatus() {
     try {
+      const prevStart = state.fermentStartTs;
       const st = await fetch("/api/status").then(r => r.json());
       state.status = st;
+      const nextStart = slotFermentStart(state.slot);
+      const nextStyle = slotStyle(state.slot);
+      if (nextStart !== prevStart || nextStyle !== state.style) {
+        state.fermentStartTs = nextStart;
+        state.style = nextStyle;
+        const sel = document.getElementById("styleSel");
+        if (sel) sel.value = String(state.style);
+        if (nextStart !== prevStart) state.segIdx = -1;
+        if (state.points.length) renderActiveView();
+      }
       const cards = document.getElementById("slotCards");
       if (cards && st.slots) {
         let html = "";
         for (const sl of st.slots) {
           if (sl.slot === 0 && !sl.active) continue;
-          const al = (sl.alarmSg || sl.alarmTemp) ? `<span class="badge b-err">ALARM</span>` : `<span class="badge b-ok">${sl.phase}</span>`;
+          const al = (sl.alarmSg || sl.alarmTemp) ? `<span class="badge b-err">ALARM</span>` : `<span class="badge ${badgeClassForPhase(sl.phase)}">${sl.phase}</span>`;
           const ogTxt = (sl.inferredOg && sl.inferredOg > sl.og + 0.005)
             ? `~${sl.inferredOg.toFixed(4)} (Bayes, obs ${sl.og.toFixed(4)})`
             : (sl.og > 0 ? sl.og.toFixed(4) : "Auto (5th sample)");
@@ -784,8 +1077,35 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
   window.prevSeg = () => { if (state.segments.length && state.segIdx > 0) { state.segIdx--; renderActiveView(); } };
   window.nextSeg = () => { if (state.segments.length && state.segIdx < state.segments.length) { state.segIdx++; renderActiveView(); } };
   window.togglePreZoom = () => { state.showPreStart = !state.showPreStart; state.cursorH = null; renderActiveView(); };
+  window.toggleExtrapolate = () => {
+    const chk = document.getElementById("extrapChk");
+    state.extrapolate = chk ? chk.checked : !state.extrapolate;
+    try { localStorage.setItem("isp_extrap", state.extrapolate ? "1" : "0"); } catch(e){}
+    state.cursorH = null;
+    renderActiveView();
+  };
+  window.changeStyle = async () => {
+    const sel = document.getElementById("styleSel");
+    const val = sel ? (parseInt(sel.value, 10) || 0) : 0;
+    state.style = val;
+    try { localStorage.setItem("isp_style_" + state.slot, String(val)); } catch(e){}
+    if (state.status && state.status.slots) {
+      const sl = state.status.slots.find(x => x.slot === state.slot);
+      if (sl) sl.style = val;
+    }
+    state.cursorH = null;
+    renderActiveView();
+    if (state.slot === 1 || state.slot === 2) {
+      try {
+        await fetch(`/get?silent=1&style_${state.slot}=${val}`, { cache: "no-store" });
+        await loadStatus();
+      } catch(e){}
+    }
+  };
 
   window.addEventListener("DOMContentLoaded", () => {
+    const chk = document.getElementById("extrapChk");
+    if (chk) chk.checked = state.extrapolate;
     const cv = document.getElementById("sgCanvas");
     if (cv) {
       const onMove = e => {
@@ -799,8 +1119,7 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       cv.addEventListener("mousemove", onMove);
       cv.addEventListener("touchmove", onMove, {passive:true});
     }
-    loadStatus();
-    loadSlot(1);
+    loadStatus().then(() => loadSlot(1));
     setInterval(loadStatus, 15000);
   });
 })();
@@ -827,7 +1146,14 @@ static const char DASHBOARD_BODY[] PROGMEM = R"rawliteral(
       <button class="sec" onclick="selectSlot(1)">Slot 1</button>
       <button class="sec" onclick="selectSlot(2)">Slot 2</button>
       <button class="sec" onclick="selectSlot(0)">Slot 0 (Unprefixed)</button>
-      <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+      <span style="margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <select id="styleSel" onchange="changeStyle()" title="Yeast attenuation &amp; finish-temperature profile" style="width:auto;padding:6px 9px;font-size:.84rem;background:#2c353f">
+          <option value="0">Standard Ale (75%)</option>
+          <option value="1">Belgian / Trappist (82%, 25°C)</option>
+          <option value="2">Lager (77%, 16°C D-rest)</option>
+          <option value="3">Full-Bodied / Sweet (67%)</option>
+        </select>
+        <label class="chk" title="Extend chart to estimated terminal gravity end time"><input id="extrapChk" type="checkbox" onchange="toggleExtrapolate()"> Extrapolate</label>
         <button id="preZoomBtn" class="sec" onclick="togglePreZoom()" style="display:none;margin-top:0">Zoom: Captured</button>
         <button class="sec" onclick="prevSeg()" style="margin-top:0">&#9664;</button>
         <span id="segLabel" style="font-size:.86rem">All</span>
@@ -879,27 +1205,32 @@ static const char DASHBOARD_BODY[] PROGMEM = R"rawliteral(
 
 static void handleStyleCss()
 {
-  server.send_P(200, "text/css", PAGE_CSS);
+  sendProgmemReliable("text/css; charset=utf-8", PAGE_CSS);
 }
 
 static void handleAppJs()
 {
-  server.send_P(200, "application/javascript", APP_JS);
+  sendProgmemReliable("application/javascript; charset=utf-8", APP_JS);
 }
 
 static void handleDashboard()
 {
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
-  server.sendContent_P(DASHBOARD_HTML);
-  server.sendContent_P(NAV_BAR);
-  server.sendContent_P(DASHBOARD_BODY);
-  server.sendContent("");
+  size_t lenHtml = strlen_P(DASHBOARD_HTML);
+  size_t lenNav = strlen_P(NAV_BAR);
+  size_t lenBody = strlen_P(DASHBOARD_BODY);
+  server.setContentLength(lenHtml + lenNav + lenBody);
+  server.send(200, "text/html; charset=utf-8", "");
+  if (server.method() == HTTP_HEAD)
+    return;
+  WiFiClient client = server.client();
+  writeProgmemAll(client, DASHBOARD_HTML, lenHtml, 15000UL) &&
+      writeProgmemAll(client, NAV_BAR, lenNav, 15000UL) &&
+      writeProgmemAll(client, DASHBOARD_BODY, lenBody, 15000UL);
 }
 
 static void handleApiStatus()
 {
-  DynamicJsonDocument doc(2048);
+  DynamicJsonDocument doc(2560);
   doc["firmware"] = FIRMWARE_VERSION;
   doc["epoch"] = epochNow();
   doc["sntp"] = sntpActive();
@@ -940,6 +1271,8 @@ static void handleApiStatus()
     o["interval"] = st.interval;
     o["ageSec"] = slotAgeSeconds(s);
     o["og"] = cfg.og[cfgIdx];
+    o["fermentStartTs"] = cfg.fermentStartTs[s];
+    o["style"] = (s == 2) ? cfg.yeastStyle[2] : ((s == 1) ? cfg.yeastStyle[1] : 0);
     o["inferredOg"] = st.robustOgVal;
     o["ogLocked"] = st.ogLocked;
     o["abv"] = st.abv;

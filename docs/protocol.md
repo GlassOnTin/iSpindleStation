@@ -22,7 +22,8 @@ Response:
 | Route | Method | Description |
 | :--- | :--- | :--- |
 | `/` (`/status`, `/hidro`) | `GET` | Live dashboard with dual-slot cards, relay sensor status, fermentation analytics, interactive chart, and calibration calculator |
-| `/api/status` | `GET` | Full JSON state snapshot for browser polling |
+| `/api/status` | `GET` | JSON state snapshot for browser polling (includes per-slot `fermentStartTs` and `style`) |
+| `/api/chart?slot=0\|1\|2` | `GET` | Compact `id,ts,sg,temp,batt,angle` CSV feed for fast chart loading over weak WiFi |
 | `/gravity` | `POST` | Ingest iSpindel reading, persist to JSONL, update TFT display, and trigger configured forwarder |
 | `/readings?since=N` | `GET` | Monotonic cursor catch-up feed (`{"cursor":M,"readings":[{id,ts,ip,payload},...]}`) for the `iSpindlePlotter` Android app |
 | `/cfg` | `GET`, `PUT`, `DELETE` | View, arm, or clear piggybacked iSpindel config (`POLY`, `sleep`, one-shot `SSID`+`PSK`, one-shot `fw` OTA) |
@@ -31,8 +32,8 @@ Response:
 | `/data/0.jsonl`..`/data/2.jsonl` | `GET` | Per-slot append-only NDJSON history |
 | `/graph/0.svg`..`/graph/2.svg` | `GET` | Server-rendered fallback SVG specific-gravity polyline |
 | `/network`, `/config`, `/managment`, `/info` | `GET` | Configuration pages for Network & Cloud, Relay Hardware, iSpindel Calibration/Alarms, and System Info |
-| `/get`, `/save_config`, `/save_management`, `/i_get` | `GET` | Merge-save query parameters into `/config.json` and apply runtime settings |
-| `/new_fermentation` | `GET`, `POST` | Reset OG lock and fermentation state for `ispindel=1\|2` (or `isp=1\|2`) |
+| `/get`, `/save_config`, `/save_management`, `/i_get` | `GET` | Merge-save query parameters into `/config.json` and apply runtime settings (pass `silent=1` to skip buzzer and return JSON) |
+| `/new_fermentation` | `GET`, `POST` | Reset OG lock, record batch start timestamp (`ts=` optional override), and clear RAM graph buffer for `ispindel=1\|2` (or `isp=1\|2`) |
 | `/update` | `GET`, `POST` | Web OTA firmware upload for the relay station |
 | `/reboot`, `/reset` | `GET`, `POST` | Schedule a clean reboot (`1 s`) or factory-reset `/config.json` and logs |
 | `/health`, `/debug` | `GET` | JSON diagnostics (firmware version, SNTP epoch, heap, SPIFFS state, forwarder status, slot ages) |
@@ -41,6 +42,6 @@ Response:
 
 - **Network & Cloud (`/network`)**: `ssid`, `password`, `ap_ssid`, `ap_pass`, `service` (`0..11`, `255` = None), `TOKEN`, `server_address`, `uri`, `custom_period`, `uri_custom`, `grainfather_uri1`, `grainfather_uri2`, `littlebock_uri1`, `littlebock_uri2`, `mqtt_user`, `mqtt_pass`.
 - **Relay Hardware (`/config`)**: `tft_rotate` (`0..3`), `ledState` (`0..1`), `buzz_yesno` (`1` = Off, `2` = On), `temp_yesno` (`1` = Off, `2` = On), `temp_unit` (`1` = °C, `2` = °F), `TempCorrection1`, `alarm_3`, `alarm_4`, `pressure_unit` (`1` = Bar, `2` = Psi, `3` = Off), `minpressure`, `maxpressure`, `maxpressure_bar`, `pressure_alarm_low`, `pressure_alarm_high`.
-- **Per-iSpindel (`/managment`)**: `ispindel_num` (`1..2`), `unit_1`, `unit_2` (`1` = SG, `2` = Plato), `SGkorekcija1`, `SGkorekcija2`, `Tempkorekcija1`, `Tempkorekcija2`, `OG1`, `OG2`, `alarm_1`, `alarm_2`, `alarm_5`, `alarm_6`, `alarm_SG1`, `alarm_SG2`.
+- **Per-iSpindel (`/managment`)**: `ispindel_num` (`1..2`), `unit_1`, `unit_2` (`1` = SG, `2` = Plato), `SGkorekcija1`, `SGkorekcija2`, `Tempkorekcija1`, `Tempkorekcija2`, `OG1`, `OG2`, `ferment_start_1`, `ferment_start_2`, `style_1`, `style_2` (`0` = Standard Ale, `1` = Belgian/Trappist, `2` = Lager, `3` = Full-Bodied/Sweet), `alarm_1`, `alarm_2`, `alarm_5`, `alarm_6`, `alarm_SG1`, `alarm_SG2`.
 
 Note: The companion soft-AP runs on `192.168.4.1/24`, so the upstream home WiFi network must use a subnet other than `192.168.4.0/24` for cloud/LAN forwarding to route properly.

@@ -7,6 +7,166 @@
 
 extern ESP8266WebServer server;
 
+// ---- Reliable HTTP Body Streaming (bypasses StreamSend 1000 ms timeout on weak Wi-Fi) ----
+static uint8_t httpIoBuf[1024];
+static char jsonLineBuf[640];
+
+static bool writeClientAll(WiFiClient &client, const uint8_t *buf, size_t len, unsigned long timeoutMs = 15000UL)
+{
+  client.setTimeout(timeoutMs);
+  size_t sent = 0;
+  unsigned long lastOk = millis();
+  while (sent < len)
+  {
+    if (!client.connected())
+      return false;
+    size_t n = client.write(buf + sent, len - sent);
+    if (n > 0)
+    {
+      sent += n;
+      lastOk = millis();
+    }
+    else if ((millis() - lastOk) >= timeoutMs)
+    {
+      return false;
+    }
+    yield();
+  }
+  return true;
+}
+
+static bool writeProgmemAll(WiFiClient &client, PGM_P pgmData, size_t total, unsigned long timeoutMs = 15000UL)
+{
+  size_t off = 0;
+  while (off < total)
+  {
+    size_t chunk = (total - off > sizeof(httpIoBuf)) ? sizeof(httpIoBuf) : (total - off);
+    memcpy_P(httpIoBuf, pgmData + off, chunk);
+    if (!writeClientAll(client, httpIoBuf, chunk, timeoutMs))
+      return false;
+    off += chunk;
+  }
+  return true;
+}
+
+static void sendProgmemReliable(const char *contentType, PGM_P pgmData, const char *cacheControl = nullptr)
+{
+  size_t total = strlen_P(pgmData);
+  if (cacheControl)
+    server.sendHeader("Cache-Control", cacheControl);
+  server.setContentLength(total);
+  server.send(200, contentType, "");
+  if (server.method() == HTTP_HEAD || total == 0)
+    return;
+  WiFiClient client = server.client();
+  writeProgmemAll(client, pgmData, total, 15000UL);
+}
+
+static void streamSpiffsReliable(File &f, const char *contentType)
+{
+  size_t rem = f.size();
+  server.setContentLength(rem);
+  server.send(200, contentType, "");
+  if (server.method() == HTTP_HEAD || rem == 0)
+    return;
+  WiFiClient client = server.client();
+  while (rem > 0)
+  {
+    size_t want = (rem > sizeof(httpIoBuf)) ? sizeof(httpIoBuf) : rem;
+    int r = f.read(httpIoBuf, want);
+    if (r <= 0)
+      break;
+    if (!writeClientAll(client, httpIoBuf, (size_t)r, 15000UL))
+      break;
+    rem -= (size_t)r;
+  }
+}
+
+static bool writeHttpChunkReliable(WiFiClient &client, const char *data, size_t len)
+{
+  if (len == 0)
+    return true;
+  char hdr[16];
+  int hlen = snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
+  return writeClientAll(client, (const uint8_t *)hdr, (size_t)hlen, 15000UL) &&
+         writeClientAll(client, (const uint8_t *)data, len, 15000UL) &&
+         writeClientAll(client, (const uint8_t *)"\r\n", 2, 15000UL);
+}
+
+// Compact CSV feed (id,ts,sg,temp,batt,angle) for fast dashboard chart loading (~5x smaller than raw JSONL)
+static void handleApiChart()
+{
+  int slot = server.hasArg("slot") ? server.arg("slot").toInt() : 1;
+  if (slot < 0 || slot > 2)
+    slot = 1;
+  const char *path = SLOT_FILE[slot];
+  if (!SPIFFS.exists(path))
+  {
+    server.send(200, "text/plain; charset=utf-8", "");
+    return;
+  }
+  File f = SPIFFS.open(path, "r");
+  if (!f)
+  {
+    server.send(500, "text/plain; charset=utf-8", "");
+    return;
+  }
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/plain; charset=utf-8", "");
+  WiFiClient client = server.client();
+  client.setTimeout(15000UL);
+
+  DynamicJsonDocument doc(768);
+  size_t outLen = 0;
+  char row[80];
+  while (f.available())
+  {
+    size_t n = f.readBytesUntil('\n', jsonLineBuf, sizeof(jsonLineBuf) - 1);
+    if (n == sizeof(jsonLineBuf) - 1)
+    {
+      while (f.available() && f.read() != '\n')
+      {
+      }
+    }
+    while (n > 0 && (jsonLineBuf[n - 1] == '\r' || jsonLineBuf[n - 1] == ' '))
+      n--;
+    jsonLineBuf[n] = '\0';
+    if (n == 0)
+      continue;
+    if (deserializeJson(doc, jsonLineBuf) == DeserializationError::Ok)
+    {
+      JsonObject pl = doc["payload"];
+      if (!pl.isNull())
+      {
+        uint32_t id = doc["id"] | 0U;
+        uint32_t ts = doc["ts"] | 0U;
+        float sg = pl["gravity"] | 0.0f;
+        float temp = pl["temperature"] | 0.0f;
+        float batt = pl["battery"] | 0.0f;
+        float angle = pl["angle"] | 0.0f;
+        int rlen = snprintf(row, sizeof(row), "%u,%u,%.6f,%.3f,%.3f,%.2f\n",
+                            id, ts, sg, temp, batt, angle);
+        if (rlen > 0 && (size_t)rlen < sizeof(row))
+        {
+          if (outLen + (size_t)rlen > sizeof(httpIoBuf))
+          {
+            if (!writeHttpChunkReliable(client, (const char *)httpIoBuf, outLen))
+              break;
+            outLen = 0;
+          }
+          memcpy(httpIoBuf + outLen, row, (size_t)rlen);
+          outLen += (size_t)rlen;
+        }
+      }
+    }
+    yield();
+  }
+  if (outLen > 0 && client.connected())
+    writeHttpChunkReliable(client, (const char *)httpIoBuf, outLen);
+  f.close();
+  server.sendContent("");
+}
+
 // ---- Piggybacked Config & OTA Push Store (ported from ispindle-proxy.go) ----
 static const int MAX_WIFI_DELIVERIES = 5;
 static const int MAX_FW_DELIVERIES = 5;
@@ -326,6 +486,7 @@ static void handleReadingsSince()
   if (server.hasArg("since"))
     since = (uint32_t)server.arg("since").toInt();
 
+  server.client().setTimeout(15000UL);
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "application/json", "");
   String head = "{\"cursor\":" + String(globalSeqId) + ",\"readings\":[";
@@ -410,7 +571,7 @@ static void handleFwBinGet()
     return;
   }
   File f = SPIFFS.open(SPINDLE_FW_PATH, "r");
-  server.streamFile(f, "application/octet-stream");
+  streamSpiffsReliable(f, "application/octet-stream");
   f.close();
 }
 
@@ -424,7 +585,7 @@ static void handleExclusionsEndpoint()
       return;
     }
     File f = SPIFFS.open(EXCLUSIONS_PATH, "r");
-    server.streamFile(f, "application/json");
+    streamSpiffsReliable(f, "application/json");
     f.close();
     return;
   }

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/GlassOnTin/iSpindleStation/commits/main"><img src="https://img.shields.io/badge/version-v0.4.0-blue?style=flat-square" alt="Version v0.4.0" /></a>
+  <a href="https://github.com/GlassOnTin/iSpindleStation/releases"><img src="https://img.shields.io/badge/version-v0.5.0-blue?style=flat-square" alt="Version v0.5.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT" /></a>
   <img src="https://img.shields.io/badge/ESP8266-4MB_Flash-e7352c?style=flat-square&logo=espressif&logoColor=white" alt="ESP8266 4MB Flash" />
   <img src="https://img.shields.io/badge/TFT-GC9A01_240%C3%97240-38dbff?style=flat-square" alt="GC9A01 240x240" />
@@ -67,7 +67,7 @@
 - **[GC9A01 240×240 Round TFT](src/display.h)** — Simultaneous upper/lower hemisphere layout for two iSpindels (Specific Gravity or °Plato, temperature, battery voltage, perimeter status/alarm arcs, and center heartbeat dot), plus live onboard relay DS18B20 temperature and vessel pressure readout, runtime backlight (`GPIO 15`), and 4-way rotation (`0..3`).
 - **[Hardware Peripherals & Alarms](src/sensors.h)** — Piezo buzzer (`GPIO 12`, 1800 Hz save confirmation and 2000 Hz alarm tone), onboard DS18B20 1-Wire thermometer (`GPIO 2`, 11-bit non-blocking 10 s poll with 6-strike fault debounce), onboard analog pressure transducer (`A0`, 15 s poll with linear Bar/Psi calibration), and 10 configurable temperature/gravity/pressure alarm bounds.
 - **[Buffering Proxy & Zero-Touch Hydrometer Management](src/proxy.h)** — Native `ispindle-proxy` compatibility: mDNS advertisement (`_ispindle-proxy._tcp` on port `80`), monotonic cursor catch-up feed (`GET /readings?since=N`), and piggybacked `POST /gravity` response configuration/OTA push (`GET/PUT/DELETE /cfg`, `/fw`, `/fw.bin`).
-- **[On-Device & Browser Fermentation Analytics](src/webui.h)** — 5th-sample OG auto-lock, ABV %, apparent attenuation %, episode segmentation, bad-data exclusions (`/exclusions`), krausen-clamped OG, Levenberg-Marquardt modified-Gompertz curve fitting with 95% credible band and ETA, diauxic plateau shading, 7-phase state machine (`Lag`, `Active`, `Slowing`, `Conditioning`, `Clarifying`, `Stuck`, `ColdCrash`), degree 1–3 polynomial calibration calculator, and spunding-pressure guidance paired with live `A0` vessel pressure.
+- **[On-Device & Browser Fermentation Analytics](src/webui.h)**: 5th-sample OG auto-lock, ABV %, apparent attenuation %, persistent batch-start boundaries (`ferment_start_1`/`2`), bad-data exclusions (`/exclusions`), compact CSV chart feed (`/api/chart`), krausen-clamped OG, Levenberg-Marquardt modified-Gompertz curve fitting with 95% credible band, toggleable forward extrapolation to terminal gravity (`Extrapolate`), 4 yeast attenuation and finish-temperature profiles (`Standard Ale`, `Belgian / Trappist`, `Lager`, `Full-Bodied / Sweet`), diauxic plateau shading, 8-phase state machine (`Lag`, `Active`, `Slowing`, `Warm / Ramp`, `Conditioning`, `Clarifying`, `Stuck`, `Cold Crash`), degree 1-3 polynomial calibration calculator, and spunding-pressure guidance paired with live `A0` vessel pressure.
 - **[Cloud & Local Forwarding](src/forwarders.h)** — 12 forwarding services (`0` UbiDots, `1` Brewfather, `2` BrewSpy, `3` Monitor.Beer, `4` Grainfather, `5` BrewPiless, `6` Little Bock, `7` Brewers Friend, `8` BrewBench, `9` MQTT + 17 Home Assistant Auto-Discovery sensors, `10` Generic HTTP `host:port`, `11` NAUTILIS Tapboard) across both on-receipt iSpindel forwarding and periodic onboard relay sensor uploads.
 
 See [docs/features.md](docs/features.md) for the full feature specification, [docs/hardware.md](docs/hardware.md) for the hardware architecture and Mermaid diagrams, and [docs/protocol.md](docs/protocol.md) for the HTTP and `/config.json` schema.
@@ -82,7 +82,7 @@ pio run
 pio run -t upload
 
 # Or upload over WiFi OTA to a running station
-curl -F "update=@.pio/build/relay/firmware.bin" http://<station-ip>/update
+curl -H "Expect:" -F "update=@.pio/build/relay/firmware.bin" http://<station-ip>/update
 ```
 
 ## Hardware Mock Test Suite

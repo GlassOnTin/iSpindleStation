@@ -10,7 +10,7 @@
 #define ONEWIRE_PIN 2
 #define PRESSURE_PIN A0
 
-static const char *FIRMWARE_VERSION = "0.4.0";
+static const char *FIRMWARE_VERSION = "0.5.0";
 static const char *CONFIG_PATH = "/config.json";
 static const char *CFG_PUSH_PATH = "/cfg_push.json";
 static const char *EXCLUSIONS_PATH = "/exclusions.json";
@@ -48,6 +48,8 @@ struct StationConfig
   float sgOffset[3] = {0.0f, 0.0f, 0.0f};   // SGkorekcija1, SGkorekcija2
   float tempOffset[3] = {0.0f, 0.0f, 0.0f}; // Tempkorekcija1, Tempkorekcija2
   float og[3] = {0.0f, 0.0f, 0.0f};         // OG1, OG2
+  uint32_t fermentStartTs[3] = {0, 0, 0};   // ferment_start_1, ferment_start_2
+  int yeastStyle[3] = {0, 0, 0};            // style_1, style_2 (0=Ale, 1=Belgian/Trappist, 2=Lager, 3=Sweet)
 
   // iSpindel 1 & 2 alarms
   int alarmTempLow[3] = {10, 10, 10};  // alarm_1 (slot 1), alarm_5 (slot 2)
@@ -120,7 +122,8 @@ enum FermPhase : uint8_t
   PHASE_CONDITIONING = 4,
   PHASE_CLARIFYING = 5,
   PHASE_STUCK = 6,
-  PHASE_COLD_CRASH = 7
+  PHASE_COLD_CRASH = 7,
+  PHASE_WARM_RAMP = 8
 };
 
 enum SpundingStage : uint8_t
@@ -167,6 +170,7 @@ struct SlotState
   float robustOgVal = 0.0f;
   SpundingStage spundStage = SPUND_NONE;
   float spundTargetSg = 0.0f;
+  float peakActiveTempC = -100.0f;
 
   // Alarm flags
   bool alarmTemp = false;
@@ -260,8 +264,53 @@ static const char *phaseLabel(FermPhase p)
     return "Stuck";
   case PHASE_COLD_CRASH:
     return "Cold Crash";
+  case PHASE_WARM_RAMP:
+    return "Warm / Ramp";
   default:
     return "Waiting";
+  }
+}
+
+static float stylePriorRem(int st)
+{
+  switch (st)
+  {
+  case 1:
+    return 0.18f; // Belgian / Trappist (~82% apparent attenuation)
+  case 2:
+    return 0.23f; // Lager (~77%)
+  case 3:
+    return 0.33f; // Full-Bodied / Sweet (~67%)
+  default:
+    return 0.25f; // Standard Ale (~75%)
+  }
+}
+
+static float styleRampAtten(int st)
+{
+  switch (st)
+  {
+  case 1:
+    return 0.62f;
+  case 2:
+    return 0.65f;
+  case 3:
+    return 0.58f;
+  default:
+    return 0.65f;
+  }
+}
+
+static float styleRampMinC(int st)
+{
+  switch (st)
+  {
+  case 1:
+    return 23.0f; // Belgian / Trappist finish ramp (23-25 C)
+  case 2:
+    return 15.0f; // Lager diacetyl rest (15-17 C)
+  default:
+    return 20.0f; // Ale finish / diacetyl rest (20-21.5 C)
   }
 }
 
@@ -394,61 +443,51 @@ static void updateSlotAnalytics(int s)
   float refOg = (st.ogLocked && ogNorm > 1.000f) ? ogNorm : maxSg;
   st.robustOgVal = refOg;
 
-  // OLS slope over last 6 hours
+  // OLS slope over last 6 hours and last 12 hours
   uint32_t tailCutoff = (lastTs > 21600U) ? (lastTs - 21600U) : firstTs;
+  uint32_t tail12Cut = (lastTs > 43200U) ? (lastTs - 43200U) : firstTs;
   double sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-  int tailN = 0;
+  double s12X = 0, s12Y = 0, s12XY = 0, s12XX = 0;
+  int tailN = 0, tail12N = 0;
   for (uint16_t i = 0; i < n; i++)
   {
     GraphPoint &gp = graphRing[s][(start + i) % GRAPH_POINTS];
+    double y = (double)ensureSg(unpackGraphSg(gp) + cfg.sgOffset[s]);
     if (gp.ts >= tailCutoff)
     {
       double x = (double)(gp.ts - tailCutoff) / 3600.0;
-      double y = (double)ensureSg(unpackGraphSg(gp) + cfg.sgOffset[s]);
       sumX += x;
       sumY += y;
       sumXY += x * y;
       sumXX += x * x;
       tailN++;
     }
+    if (gp.ts >= tail12Cut)
+    {
+      double x12 = (double)(gp.ts - tail12Cut) / 3600.0;
+      s12X += x12;
+      s12Y += y;
+      s12XY += x12 * y;
+      s12XX += x12 * x12;
+      tail12N++;
+    }
   }
   float slope = 0.0f;
   if (tailN >= 3)
   {
     double denom = tailN * sumXX - sumX * sumX;
-    if ( fabs(denom) > 1e-9 )
+    if (fabs(denom) > 1e-9)
       slope = (float)((tailN * sumXY - sumX * sumY) / denom);
+  }
+  float slope12h = slope;
+  if (tail12N >= 5)
+  {
+    double d12 = tail12N * s12XX - s12X * s12X;
+    if (fabs(d12) > 1e-9)
+      slope12h = (float)((tail12N * s12XY - s12X * s12Y) / d12);
   }
   st.ratePerHour = slope;
 
-  float refSg = fminf(sgNorm, minSg);
-  float obsDrop = refOg - refSg;
-  bool rateNearZero = (slope >= -0.00012f && slope <= 0.00040f);
-
-  // Bayesian reverse-OG inference when capture started mid-fermentation:
-  // If settled on a terminal plateau (minSg > 1.004) with observed attenuation < 45%
-  // (missed pre-capture descent), infer MAP starting gravity from the 75% attenuation
-  // prior: OG = 1 + 4*(FG - 1).
-  float obsAtten = (refOg - refSg) / fmaxf(refOg - 1.000f, 1e-4f);
-  if (rateNearZero && obsDrop >= 0.002f && refSg > 1.004f && obsAtten < 0.45f && refOg < 1.035f)
-  {
-    refOg = 1.000f + 4.0f * (refSg - 1.000f);
-    st.robustOgVal = refOg;
-    st.abv = (refOg - refSg) * 131.25f;
-    st.attenuation = 75.0f;
-  }
-
-  float drop = refOg - sgNorm;
-  float maxDrop = refOg - refSg;
-
-  // 75% attenuation prior FG, or observed terminal plateau if settled
-  float priorFg = 1.000f + 0.25f * (refOg - 1.000f);
-  if (priorFg < 0.998f)
-    priorFg = 0.998f;
-  float predFg = (rateNearZero && maxDrop >= 0.003f) ? refSg : priorFg;
-  st.predictedFg = predFg;
-
-  // Cold crash check (>= 3.5 C drop from peak or >= 1.5 C drop from warm mean once settled)
   float curTempC = (st.tempUnit == 'F' || st.tempUnit == 'f')
                        ? ((st.corrTemp - 32.0f) * 5.0f / 9.0f)
                        : st.corrTemp;
@@ -458,9 +497,58 @@ static void updateSlotAnalytics(int s)
   float warmMeanC = (st.tempUnit == 'F' || st.tempUnit == 'f')
                         ? ((warmMeanTemp - 32.0f) * 5.0f / 9.0f)
                         : warmMeanTemp;
-  bool isColdCrash = maxTemp > 0.0f && maxDrop >= 0.003f &&
-                     ((maxTempC - curTempC) >= 3.5f ||
-                      (rateNearZero && (warmMeanC - curTempC) >= 1.5f && curTempC < 16.5f));
+  if ((refOg - sgNorm) >= 0.003f && curTempC > st.peakActiveTempC && curTempC < 45.0f)
+    st.peakActiveTempC = curTempC;
+  if ((refOg - minSg) >= 0.003f && maxTempC > st.peakActiveTempC && maxTempC < 45.0f)
+    st.peakActiveTempC = maxTempC;
+
+  int styleIdx = (s == 2) ? 2 : 1;
+  int styleId = cfg.yeastStyle[styleIdx];
+  float priorRem = stylePriorRem(styleId);
+
+  float refSg = fminf(sgNorm, minSg);
+  float obsDrop = refOg - refSg;
+  bool isTrulyFlat = (spanH >= 12.0f && slope12h >= -0.000035f && slope12h <= 0.00025f &&
+                      slope >= -0.000045f);
+  bool rateSlowOrFlat = (slope12h >= -0.00012f && slope12h <= 0.00040f);
+
+  // Bayesian reverse-OG inference when capture started mid-fermentation:
+  float obsAtten = (refOg - refSg) / fmaxf(refOg - 1.000f, 1e-4f);
+  if (isTrulyFlat && obsDrop >= 0.002f && refSg > 1.004f && obsAtten < 0.45f && refOg < 1.035f)
+  {
+    refOg = 1.000f + (refSg - 1.000f) / fmaxf(priorRem, 0.10f);
+    st.robustOgVal = refOg;
+    st.abv = (refOg - refSg) * 131.25f;
+    st.attenuation = (1.0f - priorRem) * 100.0f;
+    obsAtten = 1.0f - priorRem;
+  }
+
+  float drop = refOg - sgNorm;
+  float maxDrop = refOg - refSg;
+
+  // Style attenuation prior FG, or observed terminal plateau once genuinely settled near expected FG
+  float priorFg = 1.000f + priorRem * (refOg - 1.000f);
+  if (priorFg < 0.998f)
+    priorFg = 0.998f;
+  float stuckMargin = fmaxf(0.006f, 0.11f * (refOg - 1.000f));
+  bool isSettled = isTrulyFlat && maxDrop >= 0.003f && (sgNorm <= priorFg + stuckMargin);
+  float predFg = isSettled ? refSg : priorFg;
+  st.predictedFg = predFg;
+
+  // Cold crash check (>= 3.5 C drop from peak or >= 1.5 C drop from warm mean once settled)
+  float peakRefC = (st.peakActiveTempC > maxTempC) ? st.peakActiveTempC : maxTempC;
+  bool isColdCrash = peakRefC > 0.0f && maxDrop >= 0.003f &&
+                     ((peakRefC - curTempC) >= 3.5f ||
+                      (isSettled && (warmMeanC - curTempC) >= 1.5f && curTempC < 16.5f));
+
+  // Post-krausen exothermic cooling brake or style finish-ramp window
+  float rampLoC = styleRampMinC(styleId);
+  bool exothermicBrake = (st.peakActiveTempC > 0.0f) && ((st.peakActiveTempC - curTempC) >= 1.0f) &&
+                         (curTempC < rampLoC);
+  bool needsProfileRamp = (obsAtten >= styleRampAtten(styleId)) && (curTempC < (rampLoC - 0.8f));
+  bool needsWarmRamp = !isColdCrash && !isSettled && (obsAtten >= 0.45f * (1.0f - priorRem)) &&
+                       (sgNorm > priorFg + 0.002f) && (slope12h > -0.00045f) &&
+                       (exothermicBrake || needsProfileRamp);
 
   if (isColdCrash)
   {
@@ -470,16 +558,20 @@ static void updateSlotAnalytics(int s)
   {
     st.phase = PHASE_LAG;
   }
-  else if (rateNearZero && maxDrop >= 0.003f && sgNorm <= predFg + 0.003f)
+  else if (needsWarmRamp)
+  {
+    st.phase = PHASE_WARM_RAMP;
+  }
+  else if (isSettled)
   {
     st.phase = PHASE_CONDITIONING;
   }
-  else if (rateNearZero && drop > 0.005f && sgNorm > priorFg + 0.005f)
+  else if (isTrulyFlat && drop > 0.005f && sgNorm > priorFg + stuckMargin)
   {
     st.phase = PHASE_STUCK;
   }
   else if (slope < -0.0005f || (maxDrop / fmaxf(refOg - predFg, 0.001f)) < 0.50f ||
-           (sgNorm - predFg) > 0.012f)
+           (!rateSlowOrFlat && (sgNorm - predFg) > 0.012f))
   {
     st.phase = PHASE_ACTIVE;
   }
@@ -575,6 +667,10 @@ static void loadConfig()
   cfg.tempOffset[2] = doc["Tempkorekcija2"] | 0.0f;
   cfg.og[1] = doc["OG1"] | 0.0f;
   cfg.og[2] = doc["OG2"] | 0.0f;
+  cfg.fermentStartTs[1] = doc["ferment_start_1"] | 0U;
+  cfg.fermentStartTs[2] = doc["ferment_start_2"] | 0U;
+  cfg.yeastStyle[1] = doc["style_1"] | 0;
+  cfg.yeastStyle[2] = doc["style_2"] | 0;
 
   for (int s = 1; s <= 2; s++)
   {
@@ -651,6 +747,10 @@ static bool saveConfigToDisk()
   doc["Tempkorekcija2"] = cfg.tempOffset[2];
   doc["OG1"] = cfg.og[1];
   doc["OG2"] = cfg.og[2];
+  doc["ferment_start_1"] = cfg.fermentStartTs[1];
+  doc["ferment_start_2"] = cfg.fermentStartTs[2];
+  doc["style_1"] = cfg.yeastStyle[1];
+  doc["style_2"] = cfg.yeastStyle[2];
   doc["alarm_1"] = cfg.alarmTempLow[1];
   doc["alarm_2"] = cfg.alarmTempHigh[1];
   doc["alarm_5"] = cfg.alarmTempLow[2];
