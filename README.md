@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/GlassOnTin/iSpindleStation/releases"><img src="https://img.shields.io/badge/version-v0.5.0-blue?style=flat-square" alt="Version v0.5.0" /></a>
+  <a href="https://github.com/GlassOnTin/iSpindleStation/releases"><img src="https://img.shields.io/badge/version-v0.5.1-blue?style=flat-square" alt="Version v0.5.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT" /></a>
   <img src="https://img.shields.io/badge/ESP8266-4MB_Flash-e7352c?style=flat-square&logo=espressif&logoColor=white" alt="ESP8266 4MB Flash" />
   <img src="https://img.shields.io/badge/TFT-GC9A01_240%C3%97240-38dbff?style=flat-square" alt="GC9A01 240x240" />

@@ -10,7 +10,7 @@
 #define ONEWIRE_PIN 2
 #define PRESSURE_PIN A0
 
-static const char *FIRMWARE_VERSION = "0.5.0";
+static const char *FIRMWARE_VERSION = "0.5.1";
 static const char *CONFIG_PATH = "/config.json";
 static const char *CFG_PUSH_PATH = "/cfg_push.json";
 static const char *EXCLUSIONS_PATH = "/exclusions.json";

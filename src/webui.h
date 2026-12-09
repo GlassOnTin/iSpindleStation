@@ -388,12 +388,19 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     return { og: ogFixed, fg, mu, lam, fgSigma: sigma, progress, tEndH, etaH };
   }
 
-  function buildPriorGompertz(pts, styleObj) {
+  function analysisTimeOrigin(pts, batch) {
+    const captureT0 = pts && pts.length ? pts[0].ts : 0;
+    const startTs = batch && Number(batch.fermentStartTs) || 0;
+    return startTs > 0 && startTs <= captureT0 ? startTs : captureT0;
+  }
+
+  function buildPriorGompertz(pts, styleObj, batch) {
     const st = styleObj || STYLES[0];
     if (!pts || !pts.length) return null;
-    const og = Math.max(...pts.map(p => p.sg));
+    const lockedOg = batch && Number(batch.og) || 0;
+    const og = lockedOg > 1.005 ? lockedOg : Math.max(...pts.map(p => p.sg));
     if (!(og > 1.005)) return null;
-    const lastH = (pts[pts.length - 1].ts - pts[0].ts) / 3600;
+    const lastH = (pts[pts.length - 1].ts - analysisTimeOrigin(pts, batch)) / 3600;
     const fg = Math.max(0.998, 1.0 + st.rem * (og - 1.0));
     const mu = Math.max(0.0004, (og - fg) / 96.0);
     const lam = Math.max(12.0, lastH + 2.0);
@@ -403,23 +410,24 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     return { og, fg, mu, lam, fgSigma, progress: 0, tEndH, etaH, priorOnly: true };
   }
 
-  function analyseFerment(pts) {
+  function analyseFerment(pts, batch = {}) {
     const st = getStyle(state.style);
-    const priorGomp = buildPriorGompertz(pts, st);
-    if (pts.length < 6) return { phase: "Waiting", desc: "Need at least 6 readings (>= 1 hour) to classify.", spund: null, gompertz: null, priorGompertz: priorGomp, plateaus: [] };
-    const t0 = pts[0].ts;
+    const priorGomp = buildPriorGompertz(pts, st, batch);
+    const t0 = analysisTimeOrigin(pts, batch);
+    if (pts.length < 6) return { phase: "Waiting", desc: "Need at least 6 readings (>= 1 hour) to classify.", spund: null, gompertz: null, priorGompertz: priorGomp, plateaus: [], timeOriginTs: t0 };
     const hours = pts.map(p => (p.ts - t0)/3600);
     const sgs = pts.map(p => p.sg);
     const temps = pts.map(p => p.temp);
     const lastH = hours[hours.length-1];
     const spanH = lastH - hours[0];
-    if (spanH < 1.0) return { phase: "Waiting", desc: "Collecting initial baseline readings.", spund: null, gompertz: null, priorGompertz: priorGomp, plateaus: [] };
+    if (spanH < 1.0) return { phase: "Waiting", desc: "Collecting initial baseline readings.", spund: null, gompertz: null, priorGompertz: priorGomp, plateaus: [], timeOriginTs: t0 };
 
     const plateaus = detectPlateaus(hours, sgs);
-    let ogRaw = Math.max(...sgs);
+    const ogRaw = Math.max(...sgs);
+    const lockedOg = Number(batch.og) || 0;
     const lagP = plateaus.find(p => p.kind === "Lag");
     const krausen = lagP && (lagP.sg < ogRaw - 0.0015);
-    const ogObs = krausen ? lagP.sg : ogRaw;
+    const ogObs = lockedOg > 1.005 ? lockedOg : (krausen ? lagP.sg : ogRaw);
     const fitSgs = krausen ? sgs.map(v => Math.min(v, ogObs)) : sgs;
     const cur = sgs[sgs.length-1];
 
@@ -536,7 +544,7 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
         spund = { stage: "Hold (0 psi)", note: `Leave blow-off open until SG reaches ${t10.toFixed(3)}${etaToSg(t10)} so pressure does not suppress yeast growth.` };
       }
     }
-    return { phase, desc, spund, gompertz: gomp, priorGompertz: priorGomp, plateaus, og, predFg, rate, hours, sgs, temps };
+    return { phase, desc, spund, gompertz: gomp, priorGompertz: priorGomp, plateaus, og, predFg, rate, hours, sgs, temps, timeOriginTs: t0 };
   }
 
   function drawChart(canvasId, analysis, pts) {
@@ -555,7 +563,7 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     }
     const padL = 52, padR = 46, padT = 18, padB = 42;
     const cw = W - padL - padR, ch = H - padT - padB;
-    const t0 = pts[0].ts;
+    const t0 = analysis.timeOriginTs || pts[0].ts;
     const hours = pts.map(p => (p.ts - t0)/3600);
     const lastObsH = hours[hours.length-1];
     const gomp = analysis.gompertz || (state.extrapolate ? analysis.priorGompertz : null);
@@ -808,6 +816,12 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
     return sl ? (sl.fermentStartTs || 0) : 0;
   }
 
+  function slotLockedOg(slot) {
+    if (!state.status || !state.status.slots) return 0;
+    const sl = state.status.slots.find(x => x.slot === slot);
+    return sl && sl.ogLocked && sl.og > 1.005 ? sl.og : 0;
+  }
+
   function slotStyle(slot) {
     if (state.status && state.status.slots) {
       const sl = state.status.slots.find(x => x.slot === slot);
@@ -849,7 +863,7 @@ static const char APP_JS[] PROGMEM = R"rawliteral(
       else segLabel.textContent = `Ferment ${state.segIdx+1}/${state.segments.length} (${viewPts.length} pts)`;
     }
 
-    const an = analyseFerment(viewPts);
+    const an = analyseFerment(viewPts, { fermentStartTs: fStart, og: slotLockedOg(state.slot) });
     const pBadge = document.getElementById("phaseBadge");
     if (pBadge) { pBadge.textContent = an.phase; pBadge.className = "badge " + badgeClassForPhase(an.phase); }
     const pDesc = document.getElementById("phaseDesc");

@@ -1,4 +1,4 @@
-// iSpindleStation v0.5.0 — Unified stock Nautilis iRelay + iSpindlePlotter firmware.
+// iSpindleStation v0.5.1 — Unified stock Nautilis iRelay + iSpindlePlotter firmware.
 //
 // Combines:
 // - GC9A01 240x240 round TFT display (HSPI SCK=14, MOSI=13, CS=0, DC=4, RST=5, BL=15)
